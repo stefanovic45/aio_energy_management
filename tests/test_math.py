@@ -754,7 +754,7 @@ def test_non_sequential_flexible_slots_respect_min_seq(
 
 @freeze_time("2024-07-22 14:25+03:00")
 @pytest.mark.parametrize(
-    "number_of_slots, number_of_blocks, max_number_of_slots, flexible_price_limit",
+    "number_of_slots, number_of_blocks, max_number_of_slots, flexible_price_limit, expected_blocks",
     [
         # 1. Base of 2 slots, max 4 slots, 2 blocks -> Total selected slots get divided into 2 blocks
         pytest.param(
@@ -762,14 +762,18 @@ def test_non_sequential_flexible_slots_respect_min_seq(
             2,
             4,
             3.0,
+            2,
             id="flexible_slots_respect_number_of_blocks_2",
         ),
-        # 2. Base of 3 slots, max 9 slots, 3 blocks -> Extended flexible slots split across 3 blocks
+        # 2. Base of 3 slots, max 9 slots, 3 blocks -> Only 2 blocks of 3 can be
+        # filled with slots within the flexible limit (4.0); the flexible limit
+        # is a hard constraint, so the block count degrades gracefully.
         pytest.param(
             3,
             3,
             9,
             4.0,
+            2,
             id="flexible_slots_respect_number_of_blocks_3",
         ),
     ],
@@ -781,6 +785,7 @@ def test_non_sequential_flexible_slots_respect_number_of_blocks(
     number_of_blocks: int,
     max_number_of_slots: int,
     flexible_price_limit: float,
+    expected_blocks: int,
 ) -> None:
     """Test that flexible slot configurations respect number_of_blocks."""
     result, expires_today_only = calculate_non_sequential_cheapest_hours(
@@ -803,8 +808,19 @@ def test_non_sequential_flexible_slots_respect_number_of_blocks(
     blocks: list = result.get("list")
     assert len(blocks) > 0
 
-    # Verify that the total number of combined blocks matches the requested number_of_blocks
-    assert len(blocks) == number_of_blocks
+    # Verify that the total number of combined blocks matches the expected number of blocks
+    assert len(blocks) == expected_blocks
+
+    # Every block must respect the derived block size bounds
+    total = max_number_of_slots
+    effective_blocks = min(number_of_blocks, total)
+    min_seq = max(1, total // effective_blocks)
+    max_seq = max(min_seq, math.ceil(total / effective_blocks))
+    for seq_slots in blocks:
+        slots_count = int(
+            (seq_slots["end"] - seq_slots["start"]).total_seconds() / 60 / 60
+        )
+        assert min_seq <= slots_count <= max_seq
 
 
 @freeze_time("2024-07-22 14:25+03:00")
@@ -1143,7 +1159,9 @@ def test_cheapest_hours_scenarios(
         # Scenario 1: Test default behavior
         (1, False, 3, [("10:00", "11:00"), ("12:00", "14:00")]),
         # Scenario 2: Test with non divisible min_seq_slots
-        (2, False, 3, [("12:00", "15:00")]),
+        # DP-optimal: a single block of 3 at 01:00-04:00 (8.287) is cheaper
+        # than the greedy 12:00-15:00 (8.335) the pre-DP solver returned.
+        (2, False, 3, [("01:00", "04:00")]),
         # Scenario 3: Test with non divisible min_seq_slots 2
         (3, False, 5, [("01:00", "06:00")]),
         # Scenario 4: Slots expected during nighttime and during daytime
@@ -1267,3 +1285,67 @@ def test_cheapest_hours_number_of_blocks_scenarios(
 
     # 6. Check if the total selected slots equal requested number_of_slots
     assert total_slots_selected == number_of_slots
+
+
+@freeze_time("2024-07-22 14:25+03:00")
+def test_non_sequential_flexible_slots_respect_flexible_limit(
+    today_valid, tomorrow_valid
+) -> None:
+    """Flexible slots must individually satisfy the flexible limit.
+
+    Base 3 cheapest are 10 (1.547), 13 (1.71) and 12 (1.851). Only two more
+    blocks of 3 can be filled with slots within the flexible limit of 4.0
+    (hours 0-2 and 4-6); the solver degrades to 6 slots in 2 blocks instead of
+    violating the limit (the pre-refactor solver selected hour 14, 4.774).
+    """
+    result, _ = calculate_non_sequential_cheapest_hours(
+        today=today_valid,
+        tomorrow=tomorrow_valid,
+        number_of_slots=3,
+        starting_today=False,
+        first_hour=0,
+        last_hour=23,
+        number_of_blocks=3,
+        max_number_of_slots=9,
+        flexible_price_limit=4.0,
+    )
+
+    actual_ranges = [
+        (item["start"].strftime("%H:%M"), item["end"].strftime("%H:%M"))
+        for item in result["list"]
+    ]
+    assert actual_ranges == [("00:00", "03:00"), ("04:00", "07:00")]
+    assert result["extra"]["max_price"] <= 4.0
+
+
+@freeze_time("2024-07-22 14:25+03:00")
+def test_non_sequential_flexible_with_min_seq_slots_keeps_blocks(
+    today_valid, tomorrow_valid
+) -> None:
+    """Flexible extension obeys min_seq_slots.
+
+    Base 2 cheapest are 10 (1.547) and 13 (1.71). Hour 10 cannot form a block
+    of 2 (its neighbours exceed the flexible limit of 3.0), so it is dropped
+    and the flexible slots fill 01:00-04:00 and 12:00-14:00 instead.
+    """
+    result, _ = calculate_non_sequential_cheapest_hours(
+        today=today_valid,
+        tomorrow=tomorrow_valid,
+        number_of_slots=2,
+        starting_today=False,
+        first_hour=0,
+        last_hour=23,
+        min_seq_slots=2,
+        max_number_of_slots=6,
+        flexible_price_limit=3.0,
+    )
+
+    actual_ranges = [
+        (item["start"].strftime("%H:%M"), item["end"].strftime("%H:%M"))
+        for item in result["list"]
+    ]
+    assert actual_ranges == [("01:00", "04:00"), ("12:00", "14:00")]
+
+    for item in result["list"]:
+        slots_count = int((item["end"] - item["start"]).total_seconds() / 60 / 60)
+        assert slots_count >= 2
