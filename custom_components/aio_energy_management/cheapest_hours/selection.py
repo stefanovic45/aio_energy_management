@@ -4,9 +4,8 @@ One selection problem, one solver. ``math.py`` translates a sensor
 configuration into ``SelectionRules`` and calls ``select_slots``; this module
 owns every rule that decides which slots are selected:
 
-* ``price_limit``            hard per-slot limit on multi-block selections; on
-                             a single block it judges the mean of the block
-                             (all-or-nothing)
+* ``price_limit``            hard per-slot limit; no selected slot may exceed
+                             it, flexible or not, on any selection shape
 * ``max_number_of_slots`` + ``flexible_limit``
                              extra slots (on top of ``number_of_slots``) are
                              only allowed while within the flexible limit,
@@ -20,9 +19,8 @@ owns every rule that decides which slots are selected:
 One dynamic program sits behind ``select_slots``: it picks the largest
 feasible number of slots and, for that number, the cheapest combination. The
 sequential anchor is the same program asked for a single block of exactly
-``number_of_slots``; the documented sequential rules (block-mean
-``price_limit``, edge growth under the flexible limit) are applied to that
-anchor.
+``number_of_slots``; the documented sequential rule of growing the block at
+its edges under the flexible limit is applied to that anchor.
 """
 
 from __future__ import annotations
@@ -83,13 +81,14 @@ def select_slots(
 
     if rules.single_block:
         # Documented sequential rules: the cheapest contiguous block of
-        # exactly ``number_of_slots`` anchors the selection, ``price_limit``
-        # judges the mean of that block (all-or-nothing), and only the edge
-        # slots grown afterwards must satisfy the flexible limit.
+        # exactly ``number_of_slots`` anchors the selection and only the edge
+        # slots grown afterwards must satisfy the flexible limit. The regular
+        # ``price_limit`` binds every selected slot, flexible or not.
+        allowed = _within(window, rules.price_limit, rules.inversed)
         anchor = _dp(
             window,
             mult,
-            allowed=[True] * n,
+            allowed=allowed,
             k_max=quota,
             min_block=quota,
             max_block=quota,
@@ -97,13 +96,14 @@ def select_slots(
         )
         if anchor is None:
             return []
-        if rules.price_limit is not None:
-            mean = sum(window[i] for i in anchor) / quota
-            if _past(mean, rules.price_limit, rules.inversed):
-                return []
         if rules.flex_active:
             anchor = _grow_edges(
-                window, anchor, rules.max_extra_slots, rules.flexible_limit, mult
+                window,
+                anchor,
+                rules.max_extra_slots,
+                rules.flexible_limit,
+                mult,
+                allowed,
             )
         return [starting + i for i in anchor]
 
@@ -221,35 +221,33 @@ def _grow_edges(
     max_extra: int,
     limit: float,
     mult: int,
+    allowed: list[bool],
 ) -> list[int]:
     """Grow the contiguous ``anchor`` block at its edges while within ``limit``.
 
-    The block never grows outside the window. On equal prices the earlier
-    (left) slot is preferred.
+    The block never grows outside the window, over a slot that violates the
+    regular ``price_limit`` (``allowed``), or past a neighbour beyond the
+    flexible ``limit``. On equal prices the earlier (left) slot is preferred.
     """
     start, end = anchor[0], anchor[-1] + 1
     for _ in range(max_extra):
         candidates = []
-        if start > 0:
+        if start > 0 and allowed[start - 1]:
             candidates.append((window[start - 1] * mult, 0))
-        if end < len(window):
+        if end < len(window) and allowed[end]:
             candidates.append((window[end] * mult, 1))
         if not candidates:
             break
         score, side = min(candidates)
         if score > limit * mult:
-            # The best neighbour exceeds the limit, so the other one does too.
+            # The best remaining neighbour exceeds the limit, so the other
+            # one does too.
             break
         if side == 0:
             start -= 1
         else:
             end += 1
     return list(range(start, end))
-
-
-def _past(price: float, limit: float, inversed: bool) -> bool:
-    """Return True when ``price`` is on the wrong side of ``limit``."""
-    return price < limit if inversed else price > limit
 
 
 def _within(

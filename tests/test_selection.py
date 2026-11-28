@@ -64,14 +64,32 @@ def test_single_block_ties_resolve_to_earliest() -> None:
     assert select_slots(prices, rules) == [0, 1]
 
 
-def test_single_block_price_limit_on_mean_all_or_nothing() -> None:
-    """price_limit judges the block mean; violation returns no slots at all."""
-    prices = [1.0, 9.0, 1.0, 5.0, 5.0, 5.0]
-    # Block 0-2 has mean 3.667, blocks 3-5 have mean 5.0.
-    rules = SelectionRules(number_of_slots=3, single_block=True, price_limit=4.0)
-    assert select_slots(prices, rules) == [0, 1, 2]
-    rules = SelectionRules(number_of_slots=3, single_block=True, price_limit=3.0)
+def test_single_block_price_limit_per_slot() -> None:
+    """price_limit is a hard per-slot bound, also on a single block."""
+    prices = [1.0, 2.0, 9.0, 1.0, 2.0, 5.0]
+    # Slot 2 (9.0) violates the limit, so every block containing it is out:
+    # the cheapest fully-allowed block is 0-1 (tie with 3-4, earliest wins).
+    rules = SelectionRules(number_of_slots=2, single_block=True, price_limit=3.0)
+    assert select_slots(prices, rules) == [0, 1]
+    # No contiguous block of two survives a limit of 1.5: no slots at all.
+    rules = SelectionRules(number_of_slots=2, single_block=True, price_limit=1.5)
     assert select_slots(prices, rules) == []
+
+
+def test_single_block_edge_growth_respects_price_limit() -> None:
+    """Edge growth stops at slots that violate the regular price_limit."""
+    prices = [2.8, 1.0, 2.0, 2.0, 1.0, 2.0, 5.0]
+    # Anchor 1-3 (sum 5.0, earliest of the 5.0 ties). Left edge 0 (2.8) is
+    # within the flexible limit but violates price_limit: dead side. Right
+    # edges 4 (1.0) and 5 (2.0) fit; 6 (5.0) exceeds the flexible limit.
+    rules = SelectionRules(
+        number_of_slots=3,
+        single_block=True,
+        max_number_of_slots=6,
+        flexible_limit=3.0,
+        price_limit=2.5,
+    )
+    assert select_slots(prices, rules) == [1, 2, 3, 4, 5]
 
 
 def test_single_block_growth_stops_at_flexible_limit() -> None:

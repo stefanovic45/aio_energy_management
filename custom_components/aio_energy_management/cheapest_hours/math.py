@@ -45,9 +45,8 @@ def calculate_cheapest_hours(
     this module only prepares the price window, translates the configuration
     into ``SelectionRules`` and builds the result payload.
 
-    The regular ``price_limit`` applies to the mean price of the base block on
-    sequential sensors (all-or-nothing) and to every selected slot
-    individually on non-sequential sensors.
+    The regular ``price_limit`` is a hard per-slot bound on every selected
+    slot, flexible or not, on both sensor types.
 
     Flexible slots (``max_number_of_slots`` plus ``flexible_price_limit`` or
     ``max_price_delta``) extend the base selection. The ``number_of_slots``

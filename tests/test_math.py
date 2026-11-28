@@ -485,7 +485,9 @@ def test_non_sequential_cheapest_hours_min_price(today_valid, tomorrow_valid) ->
 @freeze_time("2024-07-22 14:25+03:00")
 def test_sequential_cheapest_hours_price_limit(today_valid, tomorrow_valid) -> None:
     """Test sequential with price_limit."""
-    # Cheapest 10-slot window has mean ~3.276; price_limit below that → empty list
+    # price_limit is a hard per-slot bound (deliberate change from the legacy
+    # block-mean check): with a limit of 2.0 no contiguous run of 10 slots
+    # exists, so nothing is selected.
     result, expires_today_only = calculate_sequential_cheapest_hours(
         today_valid, tomorrow_valid, 10, False, 0, 23, price_limit=2.0
     )
@@ -495,9 +497,11 @@ def test_sequential_cheapest_hours_price_limit(today_valid, tomorrow_valid) -> N
     assert result["extra"]["max_price"] is None
     assert result["extra"]["min_price"] is None
 
-    # price_limit above mean → normal result
+    # Every 10-slot block contains a price above 4.0; the cheapest block
+    # (01:00-11:00, mean ~3.276) has a max of 4.505, so a limit of 4.6 admits
+    # it as a single contiguous item.
     result, expires_today_only = calculate_sequential_cheapest_hours(
-        today_valid, tomorrow_valid, 10, False, 0, 23, price_limit=4.0
+        today_valid, tomorrow_valid, 10, False, 0, 23, price_limit=4.6
     )
     assert expires_today_only is False
     assert len(result["list"]) == 1
@@ -1041,11 +1045,12 @@ def test_sequential_add_flexible_max_smaller_than_base(
 
 
 @freeze_time("2024-07-22 14:25+03:00")
-def test_sequential_add_flexible_price_limit_on_base_block(
+def test_sequential_add_flexible_price_limit_per_slot(
     today_valid, tomorrow_valid
 ) -> None:
-    """The regular price_limit is checked against the base block mean."""
-    # Base block 01-04 has a mean of ~2.762, above the price limit.
+    """The regular price_limit binds every slot, flexible or not."""
+    # With a limit of 2.7 no contiguous block of three allowed slots exists
+    # (only hour 01 is below it), so nothing is selected at all.
     result, _ = calculate_sequential_cheapest_hours(
         today_valid,
         tomorrow_valid,
@@ -1079,7 +1084,9 @@ def test_sequential_add_flexible_invalid_max(today_valid, tomorrow_valid) -> Non
 @freeze_time("2024-07-22 14:25+03:00")
 def test_sequential_expensive_hours_price_limit(today_valid, tomorrow_valid) -> None:
     """Test sequential with inversed=True and price_limit."""
-    # Most expensive 10-slot window has mean ~6.154; price_limit above that → empty list
+    # price_limit is a hard per-slot bound (deliberate change from the legacy
+    # block-mean check): with inversed=True slots must be priced at or above
+    # the limit, and no 10-slot block has every price >= 7.0.
     result, expires_today_only = calculate_sequential_cheapest_hours(
         today_valid, tomorrow_valid, 10, False, 0, 23, inversed=True, price_limit=7.0
     )
@@ -1089,9 +1096,10 @@ def test_sequential_expensive_hours_price_limit(today_valid, tomorrow_valid) -> 
     assert result["extra"]["max_price"] is None
     assert result["extra"]["min_price"] is None
 
-    # price_limit below mean → normal result
+    # The most expensive 10-slot block (14:00-00:00, mean ~6.154) has a min of
+    # 4.175, so a limit of 4.1 admits it as a single contiguous item.
     result, expires_today_only = calculate_sequential_cheapest_hours(
-        today_valid, tomorrow_valid, 10, False, 0, 23, inversed=True, price_limit=5.0
+        today_valid, tomorrow_valid, 10, False, 0, 23, inversed=True, price_limit=4.1
     )
     assert expires_today_only is False
     assert len(result["list"]) == 1
