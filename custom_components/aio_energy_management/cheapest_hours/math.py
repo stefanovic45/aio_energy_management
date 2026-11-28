@@ -1,15 +1,14 @@
 """Math functions for cheapest hours."""
 
-from dataclasses import dataclass
 from datetime import timedelta
 import logging
-import math
 
 import homeassistant.util.dt as dt_util
 
 from ..enums import HourPriceType
 from ..exceptions import InvalidInput, ValueNotFound
 from ..models.hour_price import HourPrice
+from .selection import SelectionRules, select_slots
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -19,19 +18,6 @@ MIN_PRICE_VALUE = -99999.9
 # Guards against floating point noise when comparing against min price + delta,
 # e.g. -0.15 + 0.03 must still include a slot priced exactly -0.12.
 PRICE_DELTA_TOLERANCE = 1e-9
-
-
-@dataclass
-class _SolverConfig:
-    """Normalized solver configuration with all precedence rules applied."""
-
-    number_of_slots: int
-    max_extra_slots: int
-    min_block: int
-    max_block: int | None
-    inversed: bool
-    price_limit: float | None
-    flexible_limit: float | None
 
 
 def calculate_cheapest_hours(
@@ -55,13 +41,9 @@ def calculate_cheapest_hours(
 
     Single solver for both sensor types:
 
-    * ``sequential=True`` selects one contiguous block of ``number_of_slots``
-      and grows it at its edges with flexible slots. The result is always a
-      single contiguous block.
-    * ``sequential=False`` selects ``number_of_slots`` slots, either as
-      individual slots or as contiguous blocks of ``min_block``..``max_block``
-      slots (derived from ``min_seq_slots``/``number_of_blocks``), optionally
-      extended with flexible slots under the same block rules.
+    The selection itself is done by the single solver in ``selection.py``;
+    this module only prepares the price window, translates the configuration
+    into ``SelectionRules`` and builds the result payload.
 
     The regular ``price_limit`` applies to the mean price of the base block on
     sequential sensors (all-or-nothing) and to every selected slot
@@ -92,7 +74,13 @@ def calculate_cheapest_hours(
         today, tomorrow, starting_today, first_hour, last_hour, mtu
     )
 
-    config = _resolve_constraints(
+    if sequential and starting + number_of_slots > ending:
+        _LOGGER.warning(
+            "The search window is too small for the requested number of sequential slots (e.g. overnight window capped to today's end)"
+        )
+        raise ValueNotFound
+
+    rules = _build_rules(
         number_of_slots=number_of_slots,
         max_number_of_slots=max_number_of_slots,
         flexible_price_limit=flexible_price_limit,
@@ -105,11 +93,7 @@ def calculate_cheapest_hours(
         sequential=sequential,
     )
 
-    if sequential:
-        slots = _solve_sequential(prices, starting, ending, config)
-    else:
-        slots = _solve_non_sequential(prices, starting, ending, config)
-
+    slots = select_slots(prices, rules, starting, ending)
     return (_build_result(prices, slots, mtu), not has_tomorrow)
 
 
@@ -245,7 +229,7 @@ def _prepare_window(
     return (prices, has_tomorrow, starting, ending)
 
 
-def _resolve_constraints(
+def _build_rules(
     number_of_slots: int,
     max_number_of_slots: int | None,
     flexible_price_limit: float | None,
@@ -256,8 +240,12 @@ def _resolve_constraints(
     inversed: bool,
     price_limit: float | None,
     sequential: bool,
-) -> _SolverConfig:
-    """Resolve all parameter interactions into a conflict-free configuration."""
+) -> SelectionRules:
+    """Translate the sensor configuration into conflict-free solver rules.
+
+    This is the single place where parameter interactions are resolved; the
+    solver in ``selection.py`` applies the resulting rules as they are.
+    """
     if max_number_of_slots is not None and max_number_of_slots < number_of_slots:
         _LOGGER.warning(
             "max_number_of_slots (%s) is less than number_of_slots (%s), "
@@ -285,211 +273,16 @@ def _resolve_constraints(
         window_prices, flexible_price_limit, max_price_delta, inversed
     )
 
-    max_extra_slots = 0
-    if max_number_of_slots is not None and flexible_limit is not None:
-        max_extra_slots = max_number_of_slots - number_of_slots
-
-    min_block = 1
-    max_block = None
-    if number_of_blocks and number_of_blocks > 0:
-        total = number_of_slots + max_extra_slots
-        effective_blocks = min(number_of_blocks, total)
-        min_block = max(1, total // effective_blocks)
-        max_block = max(min_block, math.ceil(total / effective_blocks))
-    elif min_seq_slots > 1:
-        min_block = min_seq_slots
-
-    return _SolverConfig(
+    return SelectionRules(
         number_of_slots=number_of_slots,
-        max_extra_slots=max_extra_slots,
-        min_block=min_block,
-        max_block=max_block,
         inversed=inversed,
         price_limit=price_limit,
+        max_number_of_slots=max_number_of_slots,
         flexible_limit=flexible_limit,
+        min_seq_slots=min_seq_slots,
+        number_of_blocks=number_of_blocks,
+        single_block=sequential,
     )
-
-
-def _solve_sequential(
-    prices: list[float],
-    starting: int,
-    ending: int,
-    config: _SolverConfig,
-) -> list[int]:
-    """Select a single contiguous block, optionally grown with flexible slots.
-
-    Returns the selected price indexes, or an empty list when the base block
-    mean violates ``price_limit``.
-    """
-    number_of_slots = config.number_of_slots
-
-    if (starting + number_of_slots) > ending:
-        _LOGGER.warning(
-            "The search window is too small for the requested number of sequential slots (e.g. overnight window capped to today's end)"
-        )
-        raise ValueNotFound
-
-    mult = -1 if config.inversed else 1
-    best_start = starting
-    best_sum = sum(prices[starting : starting + number_of_slots]) * mult
-    for start in range(starting + 1, ending - number_of_slots + 1):
-        block_sum = sum(prices[start : start + number_of_slots]) * mult
-        if block_sum < best_sum:
-            best_sum = block_sum
-            best_start = start
-
-    mean_price = best_sum * mult / number_of_slots
-    if config.price_limit is not None and (
-        mean_price < config.price_limit
-        if config.inversed
-        else mean_price > config.price_limit
-    ):
-        return []
-
-    start, end = best_start, best_start + number_of_slots
-    if config.max_extra_slots > 0 and config.flexible_limit is not None:
-        start, end = _extend_sequential_block(
-            prices,
-            start,
-            end,
-            starting,
-            ending,
-            config.max_extra_slots,
-            config.flexible_limit,
-            config.inversed,
-        )
-    return list(range(start, end))
-
-
-def _extend_sequential_block(
-    prices: list[float],
-    start: int,
-    end: int,
-    window_start: int,
-    window_end: int,
-    max_extra: int,
-    limit: float,
-    inversed: bool,
-) -> tuple[int, int]:
-    """Grow the block [start, end) with the best neighbouring slot while within limit.
-
-    The block never grows beyond [window_start, window_end). On equal prices the
-    earlier (left) slot is preferred.
-    """
-    mult = -1 if inversed else 1
-    for _ in range(max_extra):
-        candidates = []
-        if start > window_start:
-            candidates.append((prices[start - 1] * mult, 0))
-        if end < window_end:
-            candidates.append((prices[end] * mult, 1))
-        if not candidates:
-            break
-
-        score, side = min(candidates)
-        if score > limit * mult:
-            # The best neighbour exceeds the limit, so the other one does too.
-            break
-        if side == 0:
-            start -= 1
-        else:
-            end += 1
-    return (start, end)
-
-
-def _solve_non_sequential(
-    prices: list[float],
-    starting: int,
-    ending: int,
-    config: _SolverConfig,
-) -> list[int]:
-    """Select slots via dynamic programming over contiguous blocks.
-
-    The DP walks the search window chronologically. Every state is
-    (slot index, slots selected so far); a transition either skips the current
-    slot or places a block of ``min_block``..``max_block`` slots followed by a
-    mandatory gap, so blocks never merge. ``price_limit`` makes slots
-    ineligible everywhere. Flexible slots may only extend the base quota: the
-    ``number_of_slots`` best-priced slots of the window are exempt from the
-    flexible limit, every other selected slot must satisfy it.
-
-    Among all feasible selections it picks the largest number of slots (the
-    base quota first, then as many flexible slots as possible) and, for that
-    count, the cheapest (most expensive when ``inversed``) combination.
-    """
-    window = prices[starting:ending]
-    n = len(window)
-    mult = -1 if config.inversed else 1
-    quota = config.number_of_slots
-    max_total = min(quota + config.max_extra_slots, n)
-
-    # The quota best-priced slots of the window are the base: they are exempt
-    # from the flexible limit. Every other selected slot must satisfy it, on
-    # top of the regular price_limit which binds every selected slot.
-    eligible = _price_within(window, config.price_limit, config.inversed)
-    flex_ok = _price_within(window, config.flexible_limit, config.inversed)
-    exempt = [False] * n
-    for idx in sorted(range(n), key=lambda i: (window[i] * mult, i))[:quota]:
-        exempt[idx] = True
-    allowed = [
-        elig and (flex or exc) for elig, flex, exc in zip(eligible, flex_ok, exempt)
-    ]
-
-    # run_allowed[i]: consecutive allowed slots starting at i, for O(1) block
-    # feasibility checks.
-    run_allowed = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        run_allowed[i] = run_allowed[i + 1] + 1 if allowed[i] else 0
-
-    prefix = [0.0]
-    for price in window:
-        prefix.append(prefix[-1] + price * mult)
-
-    INF = float("inf")
-    min_block = max(1, config.min_block)
-    max_block = config.max_block if config.max_block is not None else n
-
-    # dp[i][k]: cheapest way to select k more slots from slots i..n-1, given
-    # slot i-1 is not selected (or i == 0). The value is a (cost, indexes)
-    # pair compared lexicographically, so equal-cost selections resolve to
-    # the earliest slots (matching the legacy stable price-sort tie-break).
-    dp: list[list[tuple[float, tuple[int, ...]]]] = [
-        [(INF, ())] * (max_total + 1) for _ in range(n + 1)
-    ]
-    dp[n][0] = (0.0, ())
-
-    for i in range(n - 1, -1, -1):
-        for k in range(max_total + 1):
-            best = dp[i + 1][k]  # skip slot i
-
-            # Start a block of ``length`` slots at i (over allowed slots only),
-            # followed by a mandatory gap so blocks never merge.
-            for length in range(
-                min_block, min(max_block, k, run_allowed[i]) + 1
-            ):
-                rest_cost, rest_indexes = dp[min(i + length + 1, n)][k - length]
-                if rest_cost == INF:
-                    continue
-                cost = prefix[i + length] - prefix[i] + rest_cost
-                candidate = (
-                    cost,
-                    tuple(range(i, i + length)) + rest_indexes,
-                )
-                if candidate < best:
-                    best = candidate
-
-            dp[i][k] = best
-
-    best_k = max((k for k in range(max_total + 1) if dp[0][k][0] < INF), default=0)
-
-    if best_k == 0:
-        # Constraints cannot be satisfied (e.g. number_of_slots < min_block):
-        # fall back to the cheapest allowed slots, in chronological order.
-        candidates = [i for i in range(n) if allowed[i]]
-        candidates.sort(key=lambda i: window[i] * mult)
-        return [starting + i for i in sorted(candidates[:quota])]
-
-    return [starting + idx for idx in sorted(dp[0][best_k][1])]
 
 
 def _build_result(
@@ -545,17 +338,6 @@ def _get_flexible_limit(
             return max(prices) - max_price_delta - PRICE_DELTA_TOLERANCE
         return min(prices) + max_price_delta + PRICE_DELTA_TOLERANCE
     return None
-
-
-def _price_within(
-    prices: list[float], limit: float | None, inversed: bool
-) -> list[bool]:
-    """Per-slot predicate for a price limit (all slots pass when limit is None)."""
-    if limit is None:
-        return [True] * len(prices)
-    if inversed:
-        return [price >= limit for price in prices]
-    return [price <= limit for price in prices]
 
 
 def _get_average(data: list) -> float | None:
