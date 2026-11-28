@@ -448,32 +448,39 @@ def _solve_non_sequential(
     INF = float("inf")
     min_block = max(1, config.min_block)
     max_block = config.max_block if config.max_block is not None else n
-    dp = [[INF] * (max_total + 1) for _ in range(n + 1)]
-    parent: list[list[tuple[int, int] | None]] = [
-        [None] * (max_total + 1) for _ in range(n + 1)
+
+    # dp[i][k]: cheapest way to select k more slots from slots i..n-1, given
+    # slot i-1 is not selected (or i == 0). The value is a (cost, indexes)
+    # pair compared lexicographically, so equal-cost selections resolve to
+    # the earliest slots (matching the legacy stable price-sort tie-break).
+    dp: list[list[tuple[float, tuple[int, ...]]]] = [
+        [(INF, ())] * (max_total + 1) for _ in range(n + 1)
     ]
-    dp[0][0] = 0.0
+    dp[n][0] = (0.0, ())
 
-    for i in range(n):
+    for i in range(n - 1, -1, -1):
         for k in range(max_total + 1):
-            current = dp[i][k]
-            if current == INF:
-                continue
+            best = dp[i + 1][k]  # skip slot i
 
-            if current < dp[i + 1][k]:
-                dp[i + 1][k] = current
-                parent[i + 1][k] = (i, 0)
-
+            # Start a block of ``length`` slots at i (over allowed slots only),
+            # followed by a mandatory gap so blocks never merge.
             for length in range(
-                min_block, min(max_block, max_total - k, run_allowed[i]) + 1
+                min_block, min(max_block, k, run_allowed[i]) + 1
             ):
-                nxt = i + length + 1 if i + length < n else n
-                cost = current + prefix[i + length] - prefix[i]
-                if cost < dp[nxt][k + length]:
-                    dp[nxt][k + length] = cost
-                    parent[nxt][k + length] = (i, length)
+                rest_cost, rest_indexes = dp[min(i + length + 1, n)][k - length]
+                if rest_cost == INF:
+                    continue
+                cost = prefix[i + length] - prefix[i] + rest_cost
+                candidate = (
+                    cost,
+                    tuple(range(i, i + length)) + rest_indexes,
+                )
+                if candidate < best:
+                    best = candidate
 
-    best_k = max((k for k in range(max_total + 1) if dp[n][k] < INF), default=0)
+            dp[i][k] = best
+
+    best_k = max((k for k in range(max_total + 1) if dp[0][k][0] < INF), default=0)
 
     if best_k == 0:
         # Constraints cannot be satisfied (e.g. number_of_slots < min_block):
@@ -482,15 +489,7 @@ def _solve_non_sequential(
         candidates.sort(key=lambda i: window[i] * mult)
         return [starting + i for i in sorted(candidates[:quota])]
 
-    selected: list[int] = []
-    i, k = n, best_k
-    while k > 0:
-        prev_i, length = parent[i][k]  # type: ignore[index]
-        if length > 0:
-            selected.extend(range(prev_i, prev_i + length))
-        i, k = prev_i, k - length
-
-    return [starting + idx for idx in sorted(selected)]
+    return [starting + idx for idx in sorted(dp[0][best_k][1])]
 
 
 def _build_result(
