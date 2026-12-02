@@ -1,10 +1,11 @@
 """Tests for math."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import math
 import zoneinfo
 
 from freezegun import freeze_time
+from homeassistant.util import dt as dt_util
 import numpy as np
 import pytest
 
@@ -1120,6 +1121,16 @@ def test_sequential_expensive_hours_price_limit(today_valid, tomorrow_valid) -> 
         # CONFIGURATION 2: Regular window during day, with overnight hours
         (22, 21, True, True, False, "overnight_window_with_tomorrow"),
         (22, 21, True, False, True, "overnight_window_without_tomorrow_must_fail"),
+        # CONFIGURATION 3: Overnight window starting at the last hour of today
+        (23, 22, True, True, False, "overnight_window_23_to_22_with_tomorrow"),
+        (
+            23,
+            22,
+            True,
+            False,
+            True,
+            "overnight_window_23_to_22_without_tomorrow_must_fail",
+        ),
     ],
 )
 def test_cheapest_hours_scenarios(
@@ -1164,6 +1175,45 @@ def test_cheapest_hours_scenarios(
         assert "list" in result
         assert "extra" in result
         assert len(result["list"]) > 0
+
+
+@freeze_time("2025-01-02 14:25+03:00")
+def test_overnight_window_23_to_22_non_sequential_full_config(
+    today_valid,
+    tomorrow_valid,
+) -> None:
+    """Regression test: exact reported configuration must return a result.
+
+    first_hour=23, last_hour=22, starting_today=True, non-sequential,
+    number_of_slots=12. The window runs from today 23:00 to tomorrow 22:00
+    and therefore requires tomorrow's prices.
+    """
+    result, expires_today_only = calculate_non_sequential_cheapest_hours(
+        today=today_valid,
+        tomorrow=tomorrow_valid,
+        number_of_slots=12,
+        starting_today=True,
+        first_hour=23,
+        last_hour=22,
+    )
+
+    assert expires_today_only is False
+    assert len(result["list"]) > 0
+
+    # All selected slots must fall inside the window today 23:00 .. tomorrow 22:00
+    first_slot = result["list"][0]
+    last_slot = result["list"][-1]
+    first_local = dt_util.as_local(first_slot["start"])
+    last_local = dt_util.as_local(last_slot["end"])
+    assert first_local.date() == date(2025, 1, 2) and first_local.hour == 23
+    assert last_local.date() == date(2025, 1, 3) and last_local.hour <= 22
+
+    # 12 slots selected in total
+    total_slots = sum(
+        int((item["end"] - item["start"]).total_seconds() // 3600)
+        for item in result["list"]
+    )
+    assert total_slots == 12
 
 
 @pytest.mark.parametrize(
