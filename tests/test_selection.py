@@ -29,6 +29,21 @@ def test_multi_block_respects_min_seq_slots_with_gaps() -> None:
     assert select_slots(prices, rules) == [0, 1, 4, 5]
 
 
+def test_multi_block_number_of_blocks_caps_block_count() -> None:
+    """number_of_blocks caps the number of separate contiguous blocks."""
+    prices = [1.0, 9.0, 1.0, 9.0, 1.0]
+    # Without a cap, three singleton blocks (0, 2, 4) are cheapest.
+    assert select_slots(prices, SelectionRules(number_of_slots=3)) == [0, 2, 4]
+    # A cap of two blocks forces grouping: 0-1 plus the singleton 4.
+    assert select_slots(
+        prices, SelectionRules(number_of_slots=3, number_of_blocks=2)
+    ) == [0, 1, 4]
+    # A cap of one block yields a single contiguous block.
+    assert select_slots(
+        prices, SelectionRules(number_of_slots=3, number_of_blocks=1)
+    ) == [0, 1, 2]
+
+
 def test_multi_block_inversed_selects_most_expensive() -> None:
     """Inversed selection picks the most expensive slots."""
     prices = [5.0, 1.0, 4.0, 2.0, 6.0, 3.0]

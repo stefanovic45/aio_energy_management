@@ -55,22 +55,15 @@ def calculate_cheapest_hours(
     Block constraints apply to base and flexible slots alike, so flexible
     slots can never violate ``min_seq_slots`` or ``number_of_blocks``.
     """
-    if (
-        _is_cheapest_hours_input_valid(
-            number_of_slots,
-            starting_today,
-            first_hour,
-            last_hour,
-            mtu,
-            max_number_of_slots,
-        )
-        is False
-    ):
-        _LOGGER.error("Invalid configuration for cheapest hours sensor")
-        raise InvalidInput
-
     prices, has_tomorrow, starting, ending = _prepare_window(
-        today, tomorrow, starting_today, first_hour, last_hour, mtu
+        today,
+        tomorrow,
+        number_of_slots,
+        starting_today,
+        first_hour,
+        last_hour,
+        mtu,
+        max_number_of_slots,
     )
 
     if sequential and starting + number_of_slots > ending:
@@ -167,17 +160,31 @@ def calculate_non_sequential_cheapest_hours(
 def _prepare_window(
     today: list,
     tomorrow: list,
+    number_of_slots: int,
     starting_today: bool,
     first_hour: int,
     last_hour: int,
     mtu: int,
+    max_number_of_slots: int | None = None,
 ) -> tuple[list[float], bool, int, int]:
-    """Combine, validate and window the price data.
+    """Validate the configuration and combine, window the price data.
 
     Returns the full price array, whether tomorrow's data is usable and the
     search window as ``[starting, ending)`` slot indexes (already scaled to
-    the MTU). Raises ``ValueNotFound`` when no calculation is possible.
+    the MTU). Raises ``InvalidInput`` for an invalid configuration and
+    ``ValueNotFound`` when no calculation is possible.
     """
+    if not _is_cheapest_hours_input_valid(
+        number_of_slots,
+        starting_today,
+        first_hour,
+        last_hour,
+        mtu,
+        max_number_of_slots,
+    ):
+        _LOGGER.error("Invalid configuration for cheapest hours sensor")
+        raise InvalidInput
+
     td = _check_day_light_savings(today, mtu=mtu)
     if not _is_valid_data_length(td, mtu):
         _LOGGER.error(

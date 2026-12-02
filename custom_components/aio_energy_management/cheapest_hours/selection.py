@@ -12,7 +12,8 @@ owns every rule that decides which slots are selected:
                              enforced as a hard bound when active
 * ``min_seq_slots`` / ``number_of_blocks``
                              every block of consecutive slots has a bounded
-                             length
+                             length, and ``number_of_blocks`` caps the number
+                             of separate blocks
 * ``single_block``           the selection is one contiguous block grown at
                              its edges (sequential sensor)
 
@@ -139,6 +140,11 @@ def select_slots(
             max_block=max_block,
             exact=False,
             quota=quota,
+            max_blocks=(
+                rules.number_of_blocks
+                if rules.number_of_blocks and rules.number_of_blocks > 0
+                else None
+            ),
         )
     ]
 
@@ -153,14 +159,18 @@ def _dp(
     max_block: int,
     exact: bool,
     quota: int = 0,
+    max_blocks: int | None = None,
 ) -> list[int] | None:
     """Cheapest selection of blocks under the given bounds, backward DP.
 
-    ``dp[i][k]`` holds the cheapest way to select ``k`` more slots from slots
-    ``i..n-1`` given slot ``i-1`` is not selected. Values are ``(cost,
-    indexes)`` pairs compared lexicographically, so equal-cost selections
-    resolve to the earliest slots. Every block is followed by a mandatory gap
-    so blocks never merge, which keeps the block-length bounds valid.
+    Without a block budget, ``dp[i][k]`` holds the cheapest way to select
+    ``k`` more slots from slots ``i..n-1`` given slot ``i-1`` is not selected.
+    With ``max_blocks`` set, the state carries the remaining block budget:
+    ``dp[i][k][b]`` is the cheapest selection of ``k`` more slots using at
+    most ``b`` more blocks. Values are ``(cost, indexes)`` pairs compared
+    lexicographically, so equal-cost selections resolve to the earliest
+    slots. Every block is followed by a mandatory gap so blocks never merge,
+    which keeps the block-length bounds valid.
 
     With ``exact`` only all ``k_max`` slots count and ``None`` is returned
     when infeasible. Otherwise the largest feasible count wins, falling back
@@ -175,6 +185,91 @@ def _dp(
     for price in window:
         prefix.append(prefix[-1] + price * mult)
 
+    if max_blocks is None:
+        return _dp_unbounded(
+            window,
+            mult,
+            allowed=allowed,
+            run_allowed=run_allowed,
+            prefix=prefix,
+            k_max=k_max,
+            min_block=min_block,
+            max_block=max_block,
+            exact=exact,
+            quota=quota,
+        )
+
+    budget = min(max_blocks, k_max)
+    dp: list[list[list[tuple[float, tuple[int, ...]]]]] = [
+        [[(_INF, ())] * (budget + 1) for _ in range(k_max + 1)]
+        for _ in range(n + 1)
+    ]
+    dp[n][0] = [(0.0, ())] * (budget + 1)
+
+    for i in range(n - 1, -1, -1):
+        for k in range(k_max + 1):
+            for b in range(budget + 1):
+                best = dp[i + 1][k][b]  # skip slot i
+
+                # Start a block of ``length`` slots at i (over allowed slots
+                # only), followed by a mandatory gap so blocks never merge.
+                if b > 0:
+                    for length in range(
+                        min_block, min(max_block, k, run_allowed[i]) + 1
+                    ):
+                        rest_cost, rest_indexes = dp[min(i + length + 1, n)][
+                            k - length
+                        ][b - 1]
+                        if rest_cost == _INF:
+                            continue
+                        candidate = (
+                            prefix[i + length] - prefix[i] + rest_cost,
+                            tuple(range(i, i + length)) + rest_indexes,
+                        )
+                        if candidate < best:
+                            best = candidate
+
+                dp[i][k][b] = best
+
+    if exact:
+        if dp[0][k_max][budget][0] == _INF:
+            return None
+        return list(dp[0][k_max][budget][1])
+
+    best_k = max(
+        (
+            k
+            for k in range(k_max + 1)
+            if any(dp[0][k][b][0] < _INF for b in range(budget + 1))
+        ),
+        default=0,
+    )
+    if best_k == 0:
+        # The block rules cannot be satisfied (e.g. number_of_slots below
+        # min_block): fall back to the cheapest allowed slots.
+        candidates = sorted(
+            (i for i in range(n) if allowed[i]), key=lambda i: window[i] * mult
+        )
+        return sorted(candidates[:quota])
+    best_b = min(b for b in range(budget + 1) if dp[0][best_k][b][0] < _INF)
+    return list(dp[0][best_k][best_b][1])
+
+
+def _dp_unbounded(
+    window: list[float],
+    mult: int,
+    *,
+    allowed: list[bool],
+    run_allowed: list[int],
+    prefix: list[float],
+    k_max: int,
+    min_block: int,
+    max_block: int,
+    exact: bool,
+    quota: int,
+) -> list[int] | None:
+    """Backward DP for selections without an explicit block budget."""
+    n = len(window)
     dp: list[list[tuple[float, tuple[int, ...]]]] = [
         [(_INF, ())] * (k_max + 1) for _ in range(n + 1)
     ]
