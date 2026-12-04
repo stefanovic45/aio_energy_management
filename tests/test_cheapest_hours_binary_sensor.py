@@ -2441,3 +2441,48 @@ async def test_skip_calculation_when_today_only(
 
         # Verification: mock_calc must not have been called.
         mock_calc.assert_not_called()
+
+
+async def test_cheapest_hours_overnight_23_to_22_starting_today(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression test: overnight window starting at hour 23 of today.
+
+    first_hour=23, last_hour=22, starting_today=True, non-sequential,
+    number_of_slots=12. The window runs from today 23:00 into tomorrow and
+    must produce a result as long as tomorrow's prices are available.
+    """
+    tzinfo = zoneinfo.ZoneInfo(key="Europe/Helsinki")
+    hass.config.timezone = tzinfo
+    coordinator_mock = _setup_coordinator_mock()
+
+    freezer.move_to("2024-07-13 14:25+03:00")
+    _setup_nordpool_mock(hass, "nordpool_happy_20240713.json")
+
+    sensor = CheapestHoursBinarySensor(
+        hass=hass,
+        nordpool_entity="sensor.nordpool",
+        unique_id="my_sensor",
+        name="My Sensor",
+        first_hour=23,
+        last_hour=22,
+        starting_today=True,
+        number_of_hours=12,
+        sequential=False,
+        failsafe_starting_hour=None,
+        coordinator=coordinator_mock,
+    )
+    await sensor.async_update()
+
+    attributes = sensor.extra_state_attributes
+    assert attributes["list"], "Expected a non-empty list for the overnight window"
+
+    # All slots must be inside the window: today 23:00 .. tomorrow 22:00
+    assert attributes["list"][0]["start"] >= datetime(2024, 7, 13, 23, 0, tzinfo=tzinfo)
+    assert attributes["list"][-1]["end"] <= datetime(2024, 7, 14, 22, 0, tzinfo=tzinfo)
+
+    total_slots = sum(
+        int((item["end"] - item["start"]).total_seconds() // 3600)
+        for item in attributes["list"]
+    )
+    assert total_slots == 12
