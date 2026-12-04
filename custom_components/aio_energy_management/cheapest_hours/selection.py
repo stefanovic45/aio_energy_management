@@ -73,19 +73,26 @@ def select_slots(
     absolute price indexes in chronological order.
     """
     ending = len(prices) if ending is None else ending
+    # Determines the pane in which the search is performed.
     window = prices[starting:ending]
     n = len(window)
+    # Support inversed searches
     mult = -1 if rules.inversed else 1
+    # Total number of allowed slots
     quota = rules.number_of_slots
     if n == 0 or quota <= 0:
         return []
 
     if rules.single_block:
-        # Documented sequential rules: the cheapest contiguous block of
+        # Documented sequential block rules: the cheapest contiguous block of
         # exactly ``number_of_slots`` anchors the selection and only the edge
         # slots grown afterwards must satisfy the flexible limit. The regular
         # ``price_limit`` binds every selected slot, flexible or not.
+
+        # Checks if a slot whether it falls within the price_limit.
         allowed = _within(window, rules.price_limit, rules.inversed)
+        # Asks the DP to return one continuous block within the quota.
+        # exact=true returns None if there is no valid slot given the rules.
         anchor = _dp(
             window,
             mult,
@@ -95,8 +102,10 @@ def select_slots(
             max_block=quota,
             exact=True,
         )
+        # Returns emtpy list if no valid slot could be found.
         if anchor is None:
             return []
+        # If flexible is active, try to expand to slots.
         if rules.flex_active:
             anchor = _grow_edges(
                 window,
@@ -108,20 +117,29 @@ def select_slots(
             )
         return [starting + i for i in anchor]
 
-    # Several blocks: ``price_limit`` binds every selected slot; the flexible
+    # Non sequential blocks: ``price_limit`` binds every selected slot; the flexible
     # limit is a hard bound on every slot beyond the ``number_of_slots``
     # best-priced slots of the window (the base, which stays exempt).
+
+    # Checks if each slot is eligible to the price_limit.
     eligible = _within(window, rules.price_limit, rules.inversed)
+    # Checks if each slot is eligible to the flexible_limit
     flex_ok = _within(window, rules.flexible_limit, rules.inversed)
+    # Marks the `quota` best-priced slots in the window as exempt from
+    # `flexible_limit` (while `price_limit` still applies).
     exempt = [False] * n
     for idx in sorted(range(n), key=lambda i: (window[i] * mult, i))[:quota]:
         exempt[idx] = True
+    # Marks slots as allowed only if they pass `price_limit` and either fit
+    # within `flexible_limit` or are marked `exempt`.
     allowed = [
         ok and (flex or free) for ok, flex, free in zip(eligible, flex_ok, exempt)
     ]
 
+    # Determines the block lengths.
     min_block = 1
     max_block = n
+    # Starts with number_of_blocks since it takes precedence over min_seq_slots
     if rules.number_of_blocks and rules.number_of_blocks > 0:
         total = quota + rules.max_extra_slots
         blocks = min(rules.number_of_blocks, total)
@@ -131,7 +149,8 @@ def select_slots(
         min_block = rules.min_seq_slots
 
     return [
-        starting + i for i in _dp(
+        starting + i
+        for i in _dp(
             window,
             mult,
             allowed=allowed,
@@ -185,6 +204,7 @@ def _dp(
     for price in window:
         prefix.append(prefix[-1] + price * mult)
 
+    # If max blocks is none, go to _dp_unbounded. Required because the max_block requires a 3D loop.
     if max_blocks is None:
         return _dp_unbounded(
             window,
@@ -201,8 +221,7 @@ def _dp(
 
     budget = min(max_blocks, k_max)
     dp: list[list[list[tuple[float, tuple[int, ...]]]]] = [
-        [[(_INF, ())] * (budget + 1) for _ in range(k_max + 1)]
-        for _ in range(n + 1)
+        [[(_INF, ())] * (budget + 1) for _ in range(k_max + 1)] for _ in range(n + 1)
     ]
     dp[n][0] = [(0.0, ())] * (budget + 1)
 
@@ -226,8 +245,7 @@ def _dp(
                             prefix[i + length] - prefix[i] + rest_cost,
                             tuple(range(i, i + length)) + rest_indexes,
                         )
-                        if candidate < best:
-                            best = candidate
+                        best = min(best, candidate)
 
                 dp[i][k][b] = best
 
@@ -289,8 +307,7 @@ def _dp_unbounded(
                     prefix[i + length] - prefix[i] + rest_cost,
                     tuple(range(i, i + length)) + rest_indexes,
                 )
-                if candidate < best:
-                    best = candidate
+                best = min(best, candidate)
 
             dp[i][k] = best
 
@@ -345,9 +362,7 @@ def _grow_edges(
     return list(range(start, end))
 
 
-def _within(
-    window: list[float], limit: float | None, inversed: bool
-) -> list[bool]:
+def _within(window: list[float], limit: float | None, inversed: bool) -> list[bool]:
     """Per-slot predicate for a price limit (all slots pass when None)."""
     if limit is None:
         return [True] * len(window)

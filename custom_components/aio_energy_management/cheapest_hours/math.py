@@ -45,9 +45,6 @@ def calculate_cheapest_hours(
     this module only prepares the price window, translates the configuration
     into ``SelectionRules`` and builds the result payload.
 
-    The regular ``price_limit`` is a hard per-slot bound on every selected
-    slot, flexible or not, on both sensor types.
-
     Flexible slots (``max_number_of_slots`` plus ``flexible_price_limit`` or
     ``max_price_delta``) extend the base selection. The ``number_of_slots``
     best-priced slots of the search window form the base and are never bound
@@ -66,6 +63,7 @@ def calculate_cheapest_hours(
         max_number_of_slots,
     )
 
+    # Extra safety check if the number of slots fits within the amounts of slots we have.
     if sequential and starting + number_of_slots > ending:
         _LOGGER.warning(
             "The search window is too small for the requested number of sequential slots (e.g. overnight window capped to today's end)"
@@ -89,6 +87,8 @@ def calculate_cheapest_hours(
     return (_build_result(prices, slots, mtu), not has_tomorrow)
 
 
+# To be backwards compatible with old entances of Math.py, this def exists and redirects to new function.
+# TO DO: need to be removed at some point.
 def calculate_sequential_cheapest_hours(
     today: list,
     tomorrow: list,
@@ -121,6 +121,8 @@ def calculate_sequential_cheapest_hours(
     )
 
 
+# To be backwards compatible with old entances of Math.py, this def exists and redirects to new function.
+# TO DO: need to be removed at some point.
 def calculate_non_sequential_cheapest_hours(
     today: list,
     tomorrow: list,
@@ -173,6 +175,8 @@ def _prepare_window(
     search window as ``[starting, ending)`` slot indexes (already scaled to
     the MTU). Raises ``InvalidInput`` for an invalid configuration and
     ``ValueNotFound`` when no calculation is possible.
+
+    This function replaces most of the original 'calculate_non_sequential_cheapest_hours' and 'calculate_non_sequential_cheapest_hours' resulting in way less code duplication.
     """
     if not _is_cheapest_hours_input_valid(
         number_of_slots,
@@ -185,6 +189,7 @@ def _prepare_window(
         _LOGGER.error("Invalid configuration for cheapest hours sensor")
         raise InvalidInput
 
+    # Check daylight savings & TODAY is mandatory
     td = _check_day_light_savings(today, mtu=mtu)
     if not _is_valid_data_length(td, mtu):
         _LOGGER.error(
@@ -192,10 +197,12 @@ def _prepare_window(
         )
         raise ValueNotFound
 
+    # TOMORROW is optional
     has_tomorrow = False
     tm = []
     if tomorrow:
         try:
+            # Check daylight savings
             tm_temp = _check_day_light_savings(tomorrow, mtu=mtu)
             if _is_valid_data_length(tm_temp, mtu):
                 tm = tm_temp
@@ -204,7 +211,7 @@ def _prepare_window(
             _LOGGER.debug(
                 "Tomorrow's data is invalid or empty. Proceeding with today's data only"
             )
-
+    # Function specific variables
     prices = [item.value for item in td] + [item.value for item in tm]
 
     starting = first_hour
@@ -251,6 +258,8 @@ def _build_rules(
 
     This is the single place where parameter interactions are resolved; the
     solver in ``selection.py`` applies the resulting rules as they are.
+
+    This function bridges to the selection.py, replacing much of the original 'calculate_non_sequential_cheapest_hours' extended functionality.
     """
     if max_number_of_slots is not None and max_number_of_slots < number_of_slots:
         _LOGGER.warning(
@@ -296,7 +305,9 @@ def _build_result(
     slots: list[int],
     mtu: int,
 ) -> dict:
-    """Build the final data dictionary from selected price indexes."""
+    """Build the final data dictionary from selected price indexes.
+    This part is created in the end, so we can calculate the price information.
+    """
     fd: dict = {"extra": {}}
 
     step = timedelta(minutes=mtu)
@@ -331,7 +342,8 @@ def _get_flexible_limit(
     max_price_delta: float | None,
     inversed: bool,
 ) -> float | None:
-    """Return the price limit for flexible slots.
+    """Return the price limit for flexible slots. This function determines what to
+    forward to the solver depending on the users configuration.
 
     A fixed ``flexible_price_limit`` takes precedence. Otherwise the limit is
     derived from the best price in ``prices``: cheapest price + ``max_price_delta``
